@@ -57,4 +57,5 @@ private:
 	uint32_t width_ = 0;
 	uint32_t height_ = 0;
 	std::atomic<bool> active_{false};
+	bool uses_vertical_mix_ = false;
 };

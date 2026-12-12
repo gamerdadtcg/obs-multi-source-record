@@ -106,9 +106,23 @@ bool MsrStreamSession::setup_video()
 		height_ = ovi.output_height;
 	}
 
-	/* Destinations always take OBS main mixer tracks (Advanced Audio Properties
-	 * tracks 1–6 via obs_get_audio()). Private vertical mix stays for vertical
-	 * recording only — not multistream. */
+	/* Vertical destinations use the MSR Vertical private audio mix (the same
+	 * per-source mix vertical recording uses) instead of an OBS mixer track,
+	 * so the portrait stream carries the sources in the vertical scene (mic,
+	 * game audio, ...) regardless of OBS mixer track assignments. OBS mixer
+	 * tracks are never modified. Horizontal destinations keep OBS mixer tracks. */
+	if (dest_.orientation == MsrOrientation::Vertical) {
+		auto *vc = MsrVerticalCanvas::instance();
+		audio_output_ = vc ? vc->audio() : nullptr;
+		if (!audio_output_) {
+			obs_log(LOG_ERROR, "vertical audio mix unavailable for stream '%s'", dest_.name.c_str());
+			return false;
+		}
+		uses_vertical_mix_ = true;
+		obs_log(LOG_INFO, "stream '%s' using MSR Vertical private audio mix", dest_.name.c_str());
+		return true;
+	}
+
 	audio_output_ = obs_get_audio();
 	if (!audio_output_) {
 		obs_log(LOG_ERROR, "main audio missing for stream '%s'", dest_.name.c_str());
@@ -164,7 +178,8 @@ bool MsrStreamSession::setup_encoders_and_output()
 
 	/* RTMP is single-audio-track: use the first checked OBS main mixer track. */
 	uint32_t mask = dest_.audio_track_mask ? dest_.audio_track_mask : 1u;
-	const size_t mix = first_mixer_index(mask);
+	/* Private vertical mix is a single stereo mix at index 0. */
+	const size_t mix = uses_vertical_mix_ ? 0 : first_mixer_index(mask);
 	obs_data_t *asettings = obs_data_create();
 	obs_data_set_int(asettings, "bitrate", abr);
 	std::string aenc_name = "msr-stream-aenc-" + tag + "-t" + std::to_string(mix + 1);
@@ -205,8 +220,11 @@ bool MsrStreamSession::setup_encoders_and_output()
 	obs_output_set_video_encoder(rtmp_output_, video_encoder_);
 	for (size_t i = 0; i < audio_encoders_.size(); i++)
 		obs_output_set_audio_encoder(rtmp_output_, audio_encoders_[i], i);
-	obs_log(LOG_INFO, "stream '%s' OBS audio track %zu (mask=0x%x)", dest_.name.c_str(), mix + 1,
-		(unsigned)mask);
+	if (uses_vertical_mix_)
+		obs_log(LOG_INFO, "stream '%s' audio: MSR Vertical private audio mix", dest_.name.c_str());
+	else
+		obs_log(LOG_INFO, "stream '%s' OBS audio track %zu (mask=0x%x)", dest_.name.c_str(), mix + 1,
+			(unsigned)mask);
 	return true;
 }
 
