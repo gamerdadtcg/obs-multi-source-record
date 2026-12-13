@@ -51,11 +51,77 @@ void MsrController::destroy()
 
 MsrController::~MsrController()
 {
+	vertical_meter_stop();
 	MsrSourceRecordAudio::instance().stop();
 	unregister_hotkey();
 	stop_streams();
 	stop_replays();
 	stop_all();
+}
+
+void MsrController::vertical_meter_stop()
+{
+	/* Private vertical mix audio_t may already be closed; only disconnect from OBS main audio. */
+	vertical_meter_.detach(!vertical_meter_uses_mix_);
+}
+
+MsrController::VerticalMeterInfo MsrController::vertical_meter_poll()
+{
+	VerticalMeterInfo info;
+	MsrSettings s = settings();
+	const std::vector<std::string> active = active_stream_names();
+	const MsrStreamDestination *pick = nullptr;
+	for (const auto &d : s.destinations) {
+		if (d.orientation != MsrOrientation::Vertical)
+			continue;
+		bool is_active = false;
+		for (const auto &n : active)
+			if (n == d.name)
+				is_active = true;
+		if (is_active) {
+			pick = &d;
+			info.streaming = true;
+			break;
+		}
+		if (!pick || (d.enabled && !pick->enabled))
+			pick = &d;
+	}
+	if (!pick) {
+		vertical_meter_stop();
+		return info;
+	}
+	info.has_destination = true;
+	info.dest_name = pick->name;
+
+	audio_t *target = nullptr;
+	size_t mix = 0;
+	bool uses_mix = false;
+	if (pick->vertical_audio_mode == MsrVerticalAudioMode::VerticalMix) {
+		auto *vc = MsrVerticalCanvas::instance();
+		target = vc ? vc->audio() : nullptr;
+		uses_mix = true;
+		info.label = "MSR vertical mix";
+	} else {
+		target = obs_get_audio();
+		const uint32_t mask = pick->audio_track_mask ? pick->audio_track_mask : 1u;
+		for (size_t i = 0; i < MAX_AUDIO_MIXES; i++) {
+			if (mask & (1u << i)) {
+				mix = i;
+				break;
+			}
+		}
+		info.label = "OBS track " + std::to_string(mix + 1);
+	}
+	if (vertical_meter_.attached() &&
+	    (vertical_meter_.audio() != target || vertical_meter_.mix_idx() != mix))
+		vertical_meter_.detach(!vertical_meter_uses_mix_);
+	vertical_meter_uses_mix_ = uses_mix;
+	vertical_meter_.attach(target, mix);
+	auto lv = vertical_meter_.read();
+	info.receiving = lv.receiving;
+	info.peak_db[0] = lv.peak_db[0];
+	info.peak_db[1] = lv.peak_db[1];
+	return info;
 }
 
 std::string MsrController::settings_path() const
@@ -253,6 +319,7 @@ void MsrController::load_settings()
 				d.audio_track_mask = (uint32_t)obs_data_get_int(item, "audio_track_mask");
 			if (d.audio_track_mask == 0)
 				d.audio_track_mask = 1u;
+			d.vertical_audio_mode = parse_vertical_audio_mode(obs_data_get_string(item, "vertical_audio_mode"));
 			if (!d.name.empty())
 				settings_.destinations.push_back(d);
 			obs_data_release(item);
@@ -338,6 +405,7 @@ void MsrController::save_settings()
 		obs_data_set_int(item, "video_bitrate_kbps", d.video_bitrate_kbps);
 		obs_data_set_int(item, "audio_bitrate_kbps", d.audio_bitrate_kbps);
 		obs_data_set_int(item, "audio_track_mask", (long long)d.audio_track_mask);
+		obs_data_set_string(item, "vertical_audio_mode", vertical_audio_mode_token(d.vertical_audio_mode));
 		obs_data_array_push_back(darr, item);
 		obs_data_release(item);
 	}
@@ -1478,6 +1546,7 @@ void MsrController::ws_get_settings(obs_data_t *request_data, obs_data_t *respon
 		obs_data_set_int(item, "video_bitrate_kbps", d.video_bitrate_kbps);
 		obs_data_set_int(item, "audio_bitrate_kbps", d.audio_bitrate_kbps);
 		obs_data_set_int(item, "audio_track_mask", (long long)d.audio_track_mask);
+		obs_data_set_string(item, "vertical_audio_mode", vertical_audio_mode_token(d.vertical_audio_mode));
 		{
 			obs_data_array_t *tracks = obs_data_array_create();
 			for (int ti = 0; ti < 6; ti++) {
@@ -1667,6 +1736,7 @@ void MsrController::ws_configure(obs_data_t *request_data, obs_data_t *response_
 				d.audio_track_mask = (uint32_t)obs_data_get_int(item, "audio_track_mask");
 			if (d.audio_track_mask == 0)
 				d.audio_track_mask = 1u;
+			d.vertical_audio_mode = parse_vertical_audio_mode(obs_data_get_string(item, "vertical_audio_mode"));
 			if (!d.name.empty())
 				s.destinations.push_back(d);
 			obs_data_release(item);

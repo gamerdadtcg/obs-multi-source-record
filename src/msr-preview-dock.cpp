@@ -26,6 +26,8 @@ the Free Software Foundation; either version 2 of the License, or
 #include <QSpinBox>
 #include <QEvent>
 #include <QTimer>
+#include <QPainter>
+#include <QPaintEvent>
 #include <QShowEvent>
 #include <QHideEvent>
 #include <QResizeEvent>
@@ -1368,6 +1370,74 @@ bool MsrPreviewDisplay::scale_selected(float factor)
 
 /* ---- MsrPreviewDock ----------------------------------------------------- */
 
+/** Stereo peak meter (-60..0 dBFS) with short peak hold. Painted from polled levels. */
+class MsrLevelMeter : public QWidget {
+public:
+	explicit MsrLevelMeter(QWidget *parent = nullptr) : QWidget(parent)
+	{
+		setMinimumHeight(26);
+		setMaximumHeight(26);
+		setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+	}
+
+	void set_levels(float l_db, float r_db, bool active)
+	{
+		active_ = active;
+		const float in[2] = {l_db, r_db};
+		for (int i = 0; i < 2; i++) {
+			/* fast attack, slow release (~20 dB/s at 50 ms polls) */
+			if (in[i] >= level_[i])
+				level_[i] = in[i];
+			else
+				level_[i] = level_[i] - 1.5f > in[i] ? level_[i] - 1.5f : in[i];
+			if (in[i] >= hold_[i] || hold_ttl_[i] <= 0) {
+				hold_[i] = in[i];
+				hold_ttl_[i] = 20;
+			} else {
+				hold_ttl_[i]--;
+			}
+		}
+		update();
+	}
+
+protected:
+	void paintEvent(QPaintEvent *) override
+	{
+		QPainter p(this);
+		p.fillRect(rect(), QColor(24, 24, 28));
+		const int h = (height() - 6) / 2;
+		auto frac = [](float db) {
+			const float f = (db + 60.0f) / 60.0f;
+			return f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
+		};
+		for (int i = 0; i < 2; i++) {
+			const int y = 2 + i * (h + 2);
+			const int w = width() - 4;
+			p.fillRect(2, y, w, h, QColor(48, 48, 54));
+			const int fw = (int)(w * frac(level_[i]));
+			const int gw = (int)(w * frac(-20.0f));
+			const int yw = (int)(w * frac(-9.0f));
+			p.fillRect(2, y, fw < gw ? fw : gw, h, QColor(60, 190, 80));
+			if (fw > gw)
+				p.fillRect(2 + gw, y, (fw < yw ? fw : yw) - gw, h, QColor(230, 200, 40));
+			if (fw > yw)
+				p.fillRect(2 + yw, y, fw - yw, h, QColor(230, 60, 50));
+			const int hx = 2 + (int)(w * frac(hold_[i]));
+			p.fillRect(hx - 1, y, 2, h, QColor(240, 240, 240));
+		}
+		if (!active_) {
+			p.setPen(QColor(150, 150, 150));
+			p.drawText(rect().adjusted(6, 0, 0, 0), Qt::AlignVCenter | Qt::AlignLeft, "no audio data");
+		}
+	}
+
+private:
+	float level_[2] = {-100.0f, -100.0f};
+	float hold_[2] = {-100.0f, -100.0f};
+	int hold_ttl_[2] = {0, 0};
+	bool active_ = false;
+};
+
 MsrPreviewDock::MsrPreviewDock(QWidget *parent) : QWidget(parent)
 {
 	build_ui();
@@ -1398,6 +1468,15 @@ void MsrPreviewDock::build_ui()
 	phone_frame_ = new MsrPhoneFrame(this);
 	display_ = phone_frame_->display();
 	root->addWidget(phone_frame_, 5);
+
+	meter_label_ = new QLabel(QString::fromUtf8(obs_module_text("VerticalMeterTitle")), this);
+	meter_label_->setWordWrap(true);
+	root->addWidget(meter_label_);
+	meter_ = new MsrLevelMeter(this);
+	root->addWidget(meter_);
+	meter_timer_ = new QTimer(this);
+	meter_timer_->setInterval(50);
+	connect(meter_timer_, &QTimer::timeout, this, &MsrPreviewDock::poll_meter);
 
 	hint_label_ = new QLabel(QString::fromUtf8(obs_module_text("VerticalPreviewHint")), this);
 	hint_label_->setWordWrap(true);
@@ -1457,6 +1536,43 @@ void MsrPreviewDock::build_ui()
 	connect(up_btn, &QPushButton::clicked, this, &MsrPreviewDock::on_move_up);
 	connect(down_btn, &QPushButton::clicked, this, &MsrPreviewDock::on_move_down);
 	connect(fit_btn, &QPushButton::clicked, this, &MsrPreviewDock::on_fit_selected);
+}
+
+void MsrPreviewDock::showEvent(QShowEvent *event)
+{
+	QWidget::showEvent(event);
+	if (meter_timer_)
+		meter_timer_->start();
+}
+
+void MsrPreviewDock::hideEvent(QHideEvent *event)
+{
+	QWidget::hideEvent(event);
+	if (meter_timer_)
+		meter_timer_->stop();
+	if (auto *c = MsrController::instance())
+		c->vertical_meter_stop();
+}
+
+void MsrPreviewDock::poll_meter()
+{
+	auto *c = MsrController::instance();
+	if (!c || !meter_ || !meter_label_)
+		return;
+	const auto info = c->vertical_meter_poll();
+	if (!info.has_destination) {
+		meter_->set_levels(-100.0f, -100.0f, false);
+		meter_label_->setText(QString::fromUtf8(obs_module_text("VerticalMeterTitle")) +
+				      QString(": no vertical destination"));
+		return;
+	}
+	meter_->set_levels(info.peak_db[0], info.peak_db[1], info.receiving);
+	const float pk = info.peak_db[0] > info.peak_db[1] ? info.peak_db[0] : info.peak_db[1];
+	QString t = QString::fromUtf8(obs_module_text("VerticalMeterTitle")) + QString(": %1 -> %2 | %3")
+		.arg(QString::fromStdString(info.label), QString::fromStdString(info.dest_name),
+		     info.streaming ? QString("sending") : QString("not streaming"));
+	t += pk > -100.0f ? QString(" | %1 dB").arg(pk, 0, 'f', 0) : QString(" | silent");
+	meter_label_->setText(t);
 }
 
 void MsrPreviewDock::ensure_canvas()

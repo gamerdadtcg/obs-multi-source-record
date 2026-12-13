@@ -13,6 +13,7 @@ the Free Software Foundation; either version 2 of the License, or
 #include "msr-types.hpp"
 #include "msr-session.hpp"
 #include "msr-stream-session.hpp"
+#include "msr-audio-meter.hpp"
 
 #include <obs-hotkey.h>
 
@@ -78,6 +79,18 @@ public:
 
 	std::vector<std::string> active_outputs() const;
 
+	/** Level meter for the audio the vertical stream encoder is fed (UI thread). */
+	struct VerticalMeterInfo {
+		bool has_destination = false;
+		bool receiving = false;
+		bool streaming = false;
+		float peak_db[2] = {-100.0f, -100.0f};
+		std::string label; /* e.g. "OBS track 1" / "MSR vertical mix" */
+		std::string dest_name;
+	};
+	VerticalMeterInfo vertical_meter_poll();
+	void vertical_meter_stop();
+
 	using StateCallback = std::function<void(bool recording)>;
 	void set_state_callback(StateCallback cb);
 	void set_source_record_state_callback(StateCallback cb);
@@ -131,6 +144,8 @@ private:
 	void notify_source_record_state();
 
 	mutable std::mutex mutex_;
+	MsrAudioMeter vertical_meter_;
+	bool vertical_meter_uses_mix_ = false;
 	MsrSettings settings_;
 	std::vector<std::unique_ptr<MsrSession>> sessions_;
 	std::vector<std::unique_ptr<MsrSession>> source_record_sessions_;

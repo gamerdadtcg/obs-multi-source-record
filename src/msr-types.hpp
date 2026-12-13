@@ -44,6 +44,14 @@ struct MsrSourceConfig {
 };
 
 /** One multistream RTMP/RTMPS destination. Orientation is H or V only (not Both). */
+/** Where a Vertical stream destination gets its audio. */
+enum class MsrVerticalAudioMode {
+	/** OBS main mixer track(s) (audio_track_mask) - same as Horizontal destinations. Default. */
+	MixerTrack = 0,
+	/** MSR private vertical mix built from the per-source "A" toggles. */
+	VerticalMix = 1,
+};
+
 struct MsrStreamDestination {
 	std::string name;
 	bool enabled = false;
@@ -54,6 +62,8 @@ struct MsrStreamDestination {
 	int audio_bitrate_kbps = 0; /* 0 = use global settings */
 	/** Bitmask of OBS mixer tracks 1–6 (bit0=track1). Phase 5 matrix uses this. */
 	uint32_t audio_track_mask = 1u;
+	/** Vertical destinations only: OBS mixer track (default) or MSR private vertical mix. */
+	MsrVerticalAudioMode vertical_audio_mode = MsrVerticalAudioMode::MixerTrack;
 };
 
 struct MsrSettings {
@@ -114,6 +124,18 @@ inline const char *orientation_token(MsrOrientation o)
 		return "both";
 	}
 	return "horizontal";
+}
+
+inline const char *vertical_audio_mode_token(MsrVerticalAudioMode m)
+{
+	return m == MsrVerticalAudioMode::VerticalMix ? "vertical_mix" : "track";
+}
+
+inline MsrVerticalAudioMode parse_vertical_audio_mode(const char *s)
+{
+	if (s && (strcmp(s, "vertical_mix") == 0 || strcmp(s, "mix") == 0))
+		return MsrVerticalAudioMode::VerticalMix;
+	return MsrVerticalAudioMode::MixerTrack;
 }
 
 inline MsrOrientation parse_orientation_token(const char *s, int as_int = 0)

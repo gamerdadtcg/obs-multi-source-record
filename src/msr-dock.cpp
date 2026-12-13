@@ -560,11 +560,25 @@ void MsrDock::rebuild_dest_list()
 		}
 		tl->addStretch(1);
 
+		dr.vertical_audio = new QComboBox(card);
+		dr.vertical_audio->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+		dr.vertical_audio->setToolTip(QString::fromUtf8(obs_module_text("VerticalAudioModeTooltip")));
+		dr.vertical_audio->addItem(QString::fromUtf8(obs_module_text("VerticalAudioModeTrack")),
+					   (int)MsrVerticalAudioMode::MixerTrack);
+		dr.vertical_audio->addItem(QString::fromUtf8(obs_module_text("VerticalAudioModeMix")),
+					   (int)MsrVerticalAudioMode::VerticalMix);
+		{
+			const int vi = dr.vertical_audio->findData((int)d.vertical_audio_mode);
+			if (vi >= 0)
+				dr.vertical_audio->setCurrentIndex(vi);
+		}
+
 		vl->addWidget(new QLabel(QString::fromUtf8(obs_module_text("DestinationServer")), card));
 		vl->addWidget(dr.server);
 		vl->addWidget(new QLabel(QString::fromUtf8(obs_module_text("DestinationKey")), card));
 		vl->addWidget(dr.key);
 		vl->addWidget(tracks);
+		vl->addWidget(dr.vertical_audio);
 		dest_list_layout_->addWidget(card);
 		dest_rows_.push_back(dr);
 	}
@@ -679,6 +693,9 @@ void MsrDock::apply_to_controller()
 				mask |= (1u << i);
 		}
 		d.audio_track_mask = mask ? mask : 1u;
+		if (row.vertical_audio)
+			d.vertical_audio_mode =
+				static_cast<MsrVerticalAudioMode>(row.vertical_audio->currentData().toInt());
 		if (!d.name.empty())
 			s.destinations.push_back(d);
 	}

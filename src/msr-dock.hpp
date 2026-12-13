@@ -33,6 +33,7 @@ struct MsrDestRow {
 	QLineEdit *key = nullptr;
 	QPushButton *remove = nullptr;
 	QCheckBox *track_checks[6] = {};
+	QComboBox *vertical_audio = nullptr;
 };
 
 struct MsrSrPickRow {

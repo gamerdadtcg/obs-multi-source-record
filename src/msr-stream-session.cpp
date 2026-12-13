@@ -106,12 +106,14 @@ bool MsrStreamSession::setup_video()
 		height_ = ovi.output_height;
 	}
 
-	/* Vertical destinations use the MSR Vertical private audio mix (the same
-	 * per-source mix vertical recording uses) instead of an OBS mixer track,
-	 * so the portrait stream carries the sources in the vertical scene (mic,
-	 * game audio, ...) regardless of OBS mixer track assignments. OBS mixer
-	 * tracks are never modified. Horizontal destinations keep OBS mixer tracks. */
-	if (dest_.orientation == MsrOrientation::Vertical) {
+	/* Vertical destinations default to the OBS main mixer track(s) (audio_track_mask,
+	 * e.g. Track 1 = Wave Link) like horizontal ones. Optionally
+	 * (vertical_audio_mode = vertical_mix) they use the MSR private vertical mix built
+	 * from the scene's per-source "A" toggles; that mix only sees sources that are
+	 * items in the vertical scene, so global audio devices (e.g. Mic/Aux Wave Link)
+	 * are not part of it. OBS mixer tracks are never modified. */
+	if (dest_.orientation == MsrOrientation::Vertical &&
+	    dest_.vertical_audio_mode == MsrVerticalAudioMode::VerticalMix) {
 		auto *vc = MsrVerticalCanvas::instance();
 		audio_output_ = vc ? vc->audio() : nullptr;
 		if (!audio_output_) {

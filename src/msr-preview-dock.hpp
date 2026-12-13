@@ -26,6 +26,8 @@ class QPushButton;
 class QShowEvent;
 class QHideEvent;
 class QResizeEvent;
+class QTimer;
+class MsrLevelMeter;
 class QPaintEvent;
 class QMouseEvent;
 class QWheelEvent;
@@ -162,6 +164,10 @@ public:
 	QSize sizeHint() const override { return QSize(280, 720); }
 	QSize minimumSizeHint() const override { return QSize(200, 420); }
 
+protected:
+	void showEvent(QShowEvent *event) override;
+	void hideEvent(QHideEvent *event) override;
+
 public slots:
 	void refresh_all();
 	void on_main_scene_changed();
@@ -180,6 +186,7 @@ private slots:
 	void on_preview_selection_changed(const QString &name);
 	void on_audio_button_clicked();
 	void rebuild_source_list();
+	void poll_meter();
 
 private:
 	void build_ui();
@@ -191,6 +198,9 @@ private:
 	QLabel *follow_label_ = nullptr;
 	QListWidget *source_list_ = nullptr;
 	QLabel *hint_label_ = nullptr;
+	MsrLevelMeter *meter_ = nullptr;
+	QLabel *meter_label_ = nullptr;
+	QTimer *meter_timer_ = nullptr;
 	QDoubleSpinBox *size_w_spin_ = nullptr;
 	QDoubleSpinBox *size_h_spin_ = nullptr;
 	QPushButton *scale_minus_btn_ = nullptr;
