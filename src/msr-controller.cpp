@@ -1821,6 +1821,14 @@ void MsrController::ws_vertical_status(obs_data_t *request_data, obs_data_t *res
 			obs_data_set_int(row, "bounds_type", (int)obs_sceneitem_get_bounds_type(item));
 			obs_data_set_int(row, "bounds_align", (int)obs_sceneitem_get_bounds_alignment(item));
 			obs_data_set_bool(row, "selected", obs_sceneitem_selected(item));
+			{
+				auto *vc3 = MsrVerticalCanvas::instance();
+				const char *nm3 = obs_source_get_name(src);
+				double z3 = 2.0;
+				const bool f3 = vc3 && nm3 && vc3->item_follow_mouse(nm3, &z3);
+				obs_data_set_bool(row, "follow_mouse", f3);
+				obs_data_set_double(row, "follow_zoom", z3);
+			}
 			obs_data_set_int(row, "source_width", (int)obs_source_get_width(src));
 			obs_data_set_int(row, "source_height", (int)obs_source_get_height(src));
 			/* Visible content corners via draw_transform (canvas space). */
@@ -1879,11 +1887,24 @@ void MsrController::ws_vertical_set_item(obs_data_t *request_data, obs_data_t *r
 		ok = vc->set_item_audio_enabled(name, obs_data_get_bool(request_data, "audio_enabled")) && ok;
 	if (obs_data_has_user_value(request_data, "hide_horizontal"))
 		ok = vc->set_item_hide_horizontal(name, obs_data_get_bool(request_data, "hide_horizontal")) && ok;
+	if (obs_data_has_user_value(request_data, "follow_mouse") ||
+	    obs_data_has_user_value(request_data, "follow_zoom")) {
+		const bool has_enable = obs_data_has_user_value(request_data, "follow_mouse");
+		const bool enable = has_enable && obs_data_get_bool(request_data, "follow_mouse");
+		const bool has_zoom = obs_data_has_user_value(request_data, "follow_zoom");
+		const double zoom = has_zoom ? obs_data_get_double(request_data, "follow_zoom") : 2.0;
+		ok = vc->set_item_follow_mouse(name, has_enable ? &enable : nullptr, has_zoom ? &zoom : nullptr) && ok;
+	}
 	obs_data_set_bool(response_data, "success", ok);
 	obs_data_set_string(response_data, "source_name", name);
 	obs_data_set_bool(response_data, "visible", vc->item_visible(name));
 	obs_data_set_bool(response_data, "audio_enabled", vc->item_audio_enabled(name));
 	obs_data_set_bool(response_data, "hide_horizontal", vc->item_hide_horizontal(name));
+	{
+		double z = 2.0;
+		obs_data_set_bool(response_data, "follow_mouse", vc->item_follow_mouse(name, &z));
+		obs_data_set_double(response_data, "follow_zoom", z);
+	}
 }
 
 void MsrController::ws_vertical_set_layout(obs_data_t *request_data, obs_data_t *response_data, void *priv)

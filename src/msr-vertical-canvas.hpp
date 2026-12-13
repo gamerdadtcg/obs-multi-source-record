@@ -13,6 +13,7 @@ the Free Software Foundation; either version 2 of the License, or
 #include <obs.h>
 #include <string>
 #include <vector>
+#include <map>
 #include <mutex>
 #include <atomic>
 
@@ -53,6 +54,8 @@ public:
 	void save_vertical_layouts();
 	void load_vertical_layouts();
 	void persist_current_scene_layout();
+	/** True once the saved vertical layouts have been read from disk this session. */
+	bool layouts_loaded() const { return layouts_loaded_.load(); }
 
 	/** Hook main OBS transition so vertical fade starts with it (not after SCENE_CHANGED). */
 	void attach_frontend_transition();
@@ -89,6 +92,15 @@ public:
 	bool item_hide_horizontal(const std::string &source_name);
 	void apply_horizontal_hides();
 
+	/**
+	 * Follow mouse (vertical only): for a display/monitor capture item, crop to a zoomed
+	 * region with the item's aspect ratio that pans smoothly to keep the cursor centered.
+	 * Only the vertical scene item is cropped; the landscape item is untouched.
+	 */
+	bool set_item_follow_mouse(const std::string &source_name, const bool *enable, const double *zoom);
+	bool item_follow_mouse(const std::string &source_name, double *zoom_out = nullptr);
+	static bool source_supports_follow_mouse(obs_source_t *src);
+
 	audio_t *audio();
 	void rebuild_audio_mix();
 
@@ -112,6 +124,11 @@ private:
 	obs_data_t *layouts_root(); /* locked; strong ref held in layouts_ */
 	void capture_item_to_layouts(obs_sceneitem_t *item, const std::string &scene_name);
 	void apply_item_from_data(obs_sceneitem_t *item, obs_data_t *row);
+	void load_vertical_layouts_locked();
+	void reapply_saved_layouts_locked();
+	void ensure_follow_tick_locked();
+	void follow_mouse_tick(float seconds);
+	static void on_follow_tick(void *data, float seconds);
 
 	static void on_main_item_add(void *data, calldata_t *cd);
 	static void on_main_item_remove(void *data, calldata_t *cd);
@@ -134,5 +151,13 @@ private:
 	std::atomic_bool applying_hide_horizontal_{false};
 	std::atomic_bool following_{false}; /* re-entrancy guard */
 	obs_data_t *layouts_ = nullptr; /* scene -> uuid -> transform */
+	std::atomic_bool layouts_loaded_{false};
+	bool follow_tick_added_ = false;
+	struct FollowState {
+		float cx = 0.0f;
+		float cy = 0.0f;
+		bool init = false;
+	};
+	std::map<std::string, FollowState> follow_state_; /* scene|uuid -> smoothed center (source px) */
 	static MsrVerticalCanvas *instance_;
 };

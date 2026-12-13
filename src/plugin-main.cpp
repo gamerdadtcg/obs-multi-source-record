@@ -72,6 +72,9 @@ static void frontend_event(enum obs_frontend_event event, void *)
 		 * when there was no transition / cut — follow_scene_named no-ops if already there. */
 		if (auto *vc = MsrVerticalCanvas::instance()) {
 			auto s = c->settings();
+			/* Scene switches during startup can arrive before FINISHED_LOADING. */
+			if (!vc->layouts_loaded())
+				vc->load_vertical_layouts();
 			vc->ensure((uint32_t)s.vertical_width, (uint32_t)s.vertical_height);
 			vc->set_transition_ms(s.vertical_transition_ms);
 			vc->follow_main_scene();

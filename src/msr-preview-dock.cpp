@@ -37,6 +37,7 @@ the Free Software Foundation; either version 2 of the License, or
 #include <QSignalBlocker>
 #include <QToolButton>
 #include <QMenu>
+#include <QInputDialog>
 #include <QContextMenuEvent>
 #include <QKeyEvent>
 #include <cmath>
@@ -1223,6 +1224,20 @@ void MsrPreviewDisplay::contextMenuEvent(QContextMenuEvent *event)
 	QAction *stretch = menu.addAction(QString::fromUtf8(obs_module_text("VerticalStretch")));
 	QAction *center = menu.addAction(QString::fromUtf8(obs_module_text("VerticalCenter")));
 	QAction *reset = menu.addAction(QString::fromUtf8(obs_module_text("VerticalResetTransform")));
+	QAction *follow = nullptr;
+	QAction *follow_zoom = nullptr;
+	{
+		obs_source_t *fsrc = obs_get_source_by_name(name.c_str());
+		if (MsrVerticalCanvas::source_supports_follow_mouse(fsrc)) {
+			menu.addSeparator();
+			follow = menu.addAction(QStringLiteral("Follow mouse (vertical)"));
+			follow->setCheckable(true);
+			follow->setChecked(vc->item_follow_mouse(name));
+			follow_zoom = menu.addAction(QStringLiteral("Follow mouse zoom..."));
+		}
+		if (fsrc)
+			obs_source_release(fsrc);
+	}
 	QAction *picked = menu.exec(event->globalPos());
 	if (picked == fit)
 		vc->fit_source(name);
@@ -1232,6 +1247,19 @@ void MsrPreviewDisplay::contextMenuEvent(QContextMenuEvent *event)
 		vc->center_source(name);
 	else if (picked == reset)
 		vc->reset_source_transform(name);
+	else if (follow && picked == follow) {
+		const bool on = follow->isChecked();
+		vc->set_item_follow_mouse(name, &on, nullptr);
+	} else if (follow_zoom && picked == follow_zoom) {
+		double cur = 2.0;
+		vc->item_follow_mouse(name, &cur);
+		bool okd = false;
+		const double z = QInputDialog::getDouble(this, QStringLiteral("Follow mouse zoom"),
+							 QStringLiteral("Zoom (1.0 = fit, default 2.0):"), cur, 1.0, 8.0,
+							 2, &okd);
+		if (okd)
+			vc->set_item_follow_mouse(name, nullptr, &z);
+	}
 	event->accept();
 }
 

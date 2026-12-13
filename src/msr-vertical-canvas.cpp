@@ -20,6 +20,12 @@ the Free Software Foundation; either version 2 of the License, or
 #include <string>
 #include <unordered_set>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 MsrVerticalCanvas *MsrVerticalCanvas::instance_ = nullptr;
 
@@ -42,6 +48,10 @@ void MsrVerticalCanvas::destroy()
 
 MsrVerticalCanvas::~MsrVerticalCanvas()
 {
+	if (follow_tick_added_) {
+		obs_remove_tick_callback(on_follow_tick, this);
+		follow_tick_added_ = false;
+	}
 	detach_frontend_transition();
 	detach_main_signals();
 	audio_mix_.shutdown();
@@ -397,6 +407,11 @@ bool MsrVerticalCanvas::sync_from_main(obs_scene_t *main_scene, obs_scene_t *ver
 {
 	if (!main_scene || !vert_scene)
 		return false;
+	/* Never build vertical items from defaults while the saved layouts are still unloaded. */
+	if (!layouts_loaded_.load()) {
+		load_vertical_layouts_locked();
+		reapply_saved_layouts_locked();
+	}
 
 	std::unordered_set<std::string> main_uuids;
 	std::vector<obs_sceneitem_t *> main_items;
@@ -1130,6 +1145,12 @@ obs_data_t *MsrVerticalCanvas::layouts_root()
 void MsrVerticalCanvas::load_vertical_layouts()
 {
 	std::lock_guard<std::mutex> lock(mutex_);
+	load_vertical_layouts_locked();
+	reapply_saved_layouts_locked();
+}
+
+void MsrVerticalCanvas::load_vertical_layouts_locked()
+{
 	if (layouts_) {
 		obs_data_release(layouts_);
 		layouts_ = nullptr;
@@ -1142,6 +1163,7 @@ void MsrVerticalCanvas::load_vertical_layouts()
 		obs_data_set_obj(layouts_, "scenes", scenes);
 		obs_data_release(scenes);
 		obs_log(LOG_INFO, "vertical layouts: new file (%s)", path.c_str());
+		layouts_loaded_.store(true);
 		return;
 	}
 	if (!obs_data_get_obj(layouts_, "scenes")) {
@@ -1149,14 +1171,53 @@ void MsrVerticalCanvas::load_vertical_layouts()
 		obs_data_set_obj(layouts_, "scenes", scenes);
 		obs_data_release(scenes);
 	}
+	layouts_loaded_.store(true);
 	obs_log(LOG_INFO, "vertical layouts loaded from %s", path.c_str());
+}
+
+void MsrVerticalCanvas::reapply_saved_layouts_locked()
+{
+	if (!canvas_ || !layouts_)
+		return;
+	struct Ctx {
+		MsrVerticalCanvas *self;
+		int applied;
+	} ctx{this, 0};
+	obs_canvas_enum_scenes(
+		canvas_,
+		[](void *param, obs_source_t *scene_src) -> bool {
+			auto *c = static_cast<Ctx *>(param);
+			obs_scene_t *scene = obs_scene_from_source(scene_src);
+			const char *name = obs_source_get_name(scene_src);
+			if (!scene || !name || !*name)
+				return true;
+			struct ItemCtx {
+				MsrVerticalCanvas *self;
+				const char *scene_name;
+				int *applied;
+			} ic{c->self, name, &c->applied};
+			obs_scene_enum_items(
+				scene,
+				[](obs_scene_t *, obs_sceneitem_t *item, void *p) -> bool {
+					auto *i = static_cast<ItemCtx *>(p);
+					if (i->self->apply_saved_transform(item, i->scene_name))
+						(*i->applied)++;
+					return true;
+				},
+				&ic);
+			return true;
+		},
+		&ctx);
+	obs_log(LOG_INFO, "vertical layouts re-applied to %d existing item(s)", ctx.applied);
 }
 
 void MsrVerticalCanvas::save_vertical_layouts()
 {
 	std::lock_guard<std::mutex> lock(mutex_);
-	if (!layouts_)
+	if (!layouts_ || !layouts_loaded_.load()) {
+		obs_log(LOG_INFO, "vertical layouts save skipped (not loaded yet)");
 		return;
+	}
 	const std::string path = layouts_path();
 	if (!obs_data_save_json_pretty_safe(layouts_, path.c_str(), "tmp", "bak"))
 		obs_log(LOG_WARNING, "vertical layouts save failed: %s", path.c_str());
@@ -1208,6 +1269,25 @@ void MsrVerticalCanvas::capture_item_to_layouts(obs_sceneitem_t *item, const std
 	const char *n = obs_source_get_name(src);
 	if (n)
 		obs_data_set_string(row, "name", n);
+	{
+		obs_data_t *ps = obs_sceneitem_get_private_settings(item);
+		if (ps) {
+			if (obs_data_has_user_value(ps, "msr_follow_mouse"))
+				obs_data_set_bool(row, "follow_mouse", obs_data_get_bool(ps, "msr_follow_mouse"));
+			if (obs_data_has_user_value(ps, "msr_follow_zoom"))
+				obs_data_set_double(row, "follow_zoom", obs_data_get_double(ps, "msr_follow_zoom"));
+			if (obs_data_has_user_value(ps, "msr_follow_saved_crop")) {
+				obs_data_t *sc = obs_data_get_obj(ps, "msr_follow_saved_crop");
+				if (sc) {
+					/* Persist the user's crop, not the transient follow-mouse crop. */
+					for (const char *k : {"crop_left", "crop_top", "crop_right", "crop_bottom"})
+						obs_data_set_int(row, k, obs_data_get_int(sc, k));
+					obs_data_release(sc);
+				}
+			}
+			obs_data_release(ps);
+		}
+	}
 
 	obs_data_set_obj(scene_obj, uuid, row);
 	obs_data_release(row);
@@ -1244,6 +1324,28 @@ void MsrVerticalCanvas::apply_item_from_data(obs_sceneitem_t *item, obs_data_t *
 		obs_sceneitem_set_rot(item, (float)obs_data_get_double(row, "rot"));
 	if (obs_data_has_user_value(row, "visible"))
 		obs_sceneitem_set_visible(item, obs_data_get_bool(row, "visible"));
+	if (obs_data_has_user_value(row, "follow_mouse") || obs_data_has_user_value(row, "follow_zoom")) {
+		obs_data_t *ps = obs_sceneitem_get_private_settings(item);
+		if (ps) {
+			if (obs_data_has_user_value(row, "follow_mouse"))
+				obs_data_set_bool(ps, "msr_follow_mouse", obs_data_get_bool(row, "follow_mouse"));
+			if (obs_data_has_user_value(row, "follow_zoom"))
+				obs_data_set_double(ps, "msr_follow_zoom", obs_data_get_double(row, "follow_zoom"));
+			if (obs_data_get_bool(ps, "msr_follow_mouse")) {
+				obs_data_t *sc = obs_data_create();
+				obs_sceneitem_crop c;
+				obs_sceneitem_get_crop(item, &c);
+				obs_data_set_int(sc, "crop_left", (int)obs_data_get_int(row, "crop_left"));
+				obs_data_set_int(sc, "crop_top", (int)obs_data_get_int(row, "crop_top"));
+				obs_data_set_int(sc, "crop_right", (int)obs_data_get_int(row, "crop_right"));
+				obs_data_set_int(sc, "crop_bottom", (int)obs_data_get_int(row, "crop_bottom"));
+				obs_data_set_obj(ps, "msr_follow_saved_crop", sc);
+				obs_data_release(sc);
+				ensure_follow_tick_locked();
+			}
+			obs_data_release(ps);
+		}
+	}
 	if (obs_data_has_user_value(row, "crop_left") || obs_data_has_user_value(row, "crop_top") ||
 	    obs_data_has_user_value(row, "crop_right") || obs_data_has_user_value(row, "crop_bottom")) {
 		obs_sceneitem_crop crop = {};
@@ -1282,6 +1384,10 @@ bool MsrVerticalCanvas::apply_saved_transform(obs_sceneitem_t *item, const std::
 void MsrVerticalCanvas::persist_current_scene_layout()
 {
 	std::lock_guard<std::mutex> lock(mutex_);
+	if (!layouts_loaded_.load()) {
+		obs_log(LOG_INFO, "vertical layouts save skipped (not loaded yet)");
+		return;
+	}
 	if (followed_name_.empty() || !canvas_)
 		return;
 	obs_scene_t *scene = obs_canvas_get_scene_by_name(canvas_, followed_name_.c_str());
@@ -1358,4 +1464,334 @@ void MsrVerticalCanvas::on_frontend_transition_start(void *data, calldata_t *cd)
 		self->follow_scene_named(name, true);
 	}
 	obs_source_release(target);
+}
+
+/* ---------------- Follow mouse (vertical only) ---------------- */
+
+static constexpr const char *kFollowKey = "msr_follow_mouse";
+static constexpr const char *kFollowZoomKey = "msr_follow_zoom";
+static constexpr const char *kFollowSavedCropKey = "msr_follow_saved_crop";
+static constexpr double kFollowDefaultZoom = 2.0;
+
+bool MsrVerticalCanvas::source_supports_follow_mouse(obs_source_t *src)
+{
+	if (!src)
+		return false;
+	const char *id = obs_source_get_unversioned_id(src);
+	if (!id)
+		id = obs_source_get_id(src);
+	if (!id)
+		return false;
+	return strcmp(id, "monitor_capture") == 0 || strcmp(id, "display_capture") == 0 ||
+	       strcmp(id, "xshm_input") == 0 || strcmp(id, "xcomposite_input") == 0;
+}
+
+static bool item_follow_enabled(obs_sceneitem_t *item)
+{
+	obs_data_t *ps = obs_sceneitem_get_private_settings(item);
+	if (!ps)
+		return false;
+	const bool on = obs_data_get_bool(ps, kFollowKey);
+	obs_data_release(ps);
+	return on;
+}
+
+static double item_follow_zoom(obs_sceneitem_t *item)
+{
+	obs_data_t *ps = obs_sceneitem_get_private_settings(item);
+	if (!ps)
+		return kFollowDefaultZoom;
+	double z = obs_data_has_user_value(ps, kFollowZoomKey) ? obs_data_get_double(ps, kFollowZoomKey)
+								: kFollowDefaultZoom;
+	obs_data_release(ps);
+	if (!(z >= 1.0))
+		z = z > 0.0 ? 1.0 : kFollowDefaultZoom;
+	if (z > 8.0)
+		z = 8.0;
+	return z;
+}
+
+#ifdef _WIN32
+struct MsrMonitorFind {
+	std::string want;
+	RECT rect;
+	bool found;
+	int index;
+	int want_index;
+};
+
+static BOOL CALLBACK msr_monitor_cb(HMONITOR mon, HDC, LPRECT, LPARAM lp)
+{
+	auto *f = reinterpret_cast<MsrMonitorFind *>(lp);
+	MONITORINFOEXA mi = {};
+	mi.cbSize = sizeof(mi);
+	if (GetMonitorInfoA(mon, &mi)) {
+		const bool match = !f->want.empty() ? (f->want == mi.szDevice) : (f->index == f->want_index);
+		if (match) {
+			f->rect = mi.rcMonitor;
+			f->found = true;
+			return FALSE;
+		}
+	}
+	f->index++;
+	return TRUE;
+}
+#endif
+
+/** Cursor position mapped into the capture source's pixel space. */
+static bool cursor_in_source(obs_source_t *src, float sw, float sh, float &cx, float &cy)
+{
+#ifdef _WIN32
+	POINT pt;
+	if (!GetCursorPos(&pt))
+		return false;
+	MsrMonitorFind f;
+	f.found = false;
+	f.index = 0;
+	f.want_index = -1;
+	f.rect = {};
+	obs_data_t *st = obs_source_get_settings(src);
+	if (st) {
+		const char *mid = obs_data_get_string(st, "monitor_id");
+		if (mid && *mid)
+			f.want = mid;
+		else if (obs_data_has_user_value(st, "monitor"))
+			f.want_index = (int)obs_data_get_int(st, "monitor");
+		obs_data_release(st);
+	}
+	EnumDisplayMonitors(nullptr, nullptr, msr_monitor_cb, reinterpret_cast<LPARAM>(&f));
+	float ml = 0.0f, mt = 0.0f, mw = sw, mh = sh;
+	if (f.found) {
+		ml = (float)f.rect.left;
+		mt = (float)f.rect.top;
+		mw = (float)(f.rect.right - f.rect.left);
+		mh = (float)(f.rect.bottom - f.rect.top);
+	}
+	if (mw < 1.0f || mh < 1.0f)
+		return false;
+	cx = ((float)pt.x - ml) * (sw / mw);
+	cy = ((float)pt.y - mt) * (sh / mh);
+	return true;
+#else
+	UNUSED_PARAMETER(src);
+	UNUSED_PARAMETER(sw);
+	UNUSED_PARAMETER(sh);
+	UNUSED_PARAMETER(cx);
+	UNUSED_PARAMETER(cy);
+	return false;
+#endif
+}
+
+void MsrVerticalCanvas::ensure_follow_tick_locked()
+{
+	if (follow_tick_added_)
+		return;
+	obs_add_tick_callback(on_follow_tick, this);
+	follow_tick_added_ = true;
+}
+
+void MsrVerticalCanvas::on_follow_tick(void *data, float seconds)
+{
+	auto *self = static_cast<MsrVerticalCanvas *>(data);
+	if (self)
+		self->follow_mouse_tick(seconds);
+}
+
+void MsrVerticalCanvas::follow_mouse_tick(float seconds)
+{
+	std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+	if (!lock.owns_lock() || !canvas_ || followed_name_.empty())
+		return;
+	obs_scene_t *scene = obs_canvas_get_scene_by_name(canvas_, followed_name_.c_str());
+	if (!scene)
+		return;
+
+	struct Ctx {
+		MsrVerticalCanvas *self;
+		float dt;
+	} ctx{this, seconds > 0.0f ? seconds : 1.0f / 60.0f};
+
+	obs_scene_enum_items(
+		scene,
+		[](obs_scene_t *, obs_sceneitem_t *item, void *p) -> bool {
+			auto *c = static_cast<Ctx *>(p);
+			if (!item_follow_enabled(item))
+				return true;
+			obs_source_t *src = obs_sceneitem_get_source(item);
+			if (!source_supports_follow_mouse(src))
+				return true;
+			const float sw = (float)obs_source_get_width(src);
+			const float sh = (float)obs_source_get_height(src);
+			if (sw < 2.0f || sh < 2.0f)
+				return true;
+
+			/* Window aspect: bounds box if the item uses bounds, otherwise its scaled size. */
+			float ww = 0.0f, wh = 0.0f;
+			if (obs_sceneitem_get_bounds_type(item) != OBS_BOUNDS_NONE) {
+				vec2 b;
+				obs_sceneitem_get_bounds(item, &b);
+				ww = b.x;
+				wh = b.y;
+			} else {
+				obs_sceneitem_crop cr;
+				obs_sceneitem_get_crop(item, &cr);
+				vec2 sc;
+				obs_sceneitem_get_scale(item, &sc);
+				ww = (sw - (float)cr.left - (float)cr.right) * std::fabs(sc.x);
+				wh = (sh - (float)cr.top - (float)cr.bottom) * std::fabs(sc.y);
+			}
+			if (ww < 1.0f || wh < 1.0f)
+				return true;
+			const float aspect = ww / wh;
+
+			/* Largest region of the window's aspect that fits the source, divided by zoom. */
+			float rw, rh;
+			if (sw / sh > aspect) {
+				rh = sh;
+				rw = sh * aspect;
+			} else {
+				rw = sw;
+				rh = sw / aspect;
+			}
+			const float zoom = (float)item_follow_zoom(item);
+			rw /= zoom;
+			rh /= zoom;
+			if (rw < 2.0f || rh < 2.0f)
+				return true;
+
+			float tx = sw * 0.5f, ty = sh * 0.5f;
+			cursor_in_source(src, sw, sh, tx, ty);
+
+			const char *uuid = obs_source_get_uuid(src);
+			std::string key = c->self->followed_name_ + "|" + (uuid ? uuid : "");
+			FollowState &st = c->self->follow_state_[key];
+			if (!st.init) {
+				st.cx = tx;
+				st.cy = ty;
+				st.init = true;
+			} else {
+				/* Smooth pan: exponential approach, ~120 ms time constant. */
+				const float a = 1.0f - std::exp(-c->dt / 0.12f);
+				st.cx += (tx - st.cx) * a;
+				st.cy += (ty - st.cy) * a;
+			}
+
+			float left = st.cx - rw * 0.5f;
+			float top = st.cy - rh * 0.5f;
+			left = std::max(0.0f, std::min(left, sw - rw));
+			top = std::max(0.0f, std::min(top, sh - rh));
+			const int l = (int)std::lround(left);
+			const int t = (int)std::lround(top);
+			int r = (int)std::lround(sw - rw - left);
+			int b = (int)std::lround(sh - rh - top);
+			if (r < 0)
+				r = 0;
+			if (b < 0)
+				b = 0;
+
+			obs_sceneitem_crop cur;
+			obs_sceneitem_get_crop(item, &cur);
+			if ((int)cur.left != l || (int)cur.top != t || (int)cur.right != r || (int)cur.bottom != b) {
+				obs_sceneitem_crop nc = {};
+				nc.left = (uint32_t)l;
+				nc.top = (uint32_t)t;
+				nc.right = (uint32_t)r;
+				nc.bottom = (uint32_t)b;
+				obs_sceneitem_set_crop(item, &nc);
+			}
+			return true;
+		},
+		&ctx);
+	obs_scene_release(scene);
+}
+
+bool MsrVerticalCanvas::set_item_follow_mouse(const std::string &source_name, const bool *enable, const double *zoom)
+{
+	if (source_name.empty())
+		return false;
+	std::lock_guard<std::mutex> lock(mutex_);
+	obs_scene_t *scene = nullptr;
+	if (canvas_ && !followed_name_.empty())
+		scene = obs_canvas_get_scene_by_name(canvas_, followed_name_.c_str());
+	if (!scene)
+		return false;
+	obs_sceneitem_t *item = find_item_by_name(scene, source_name);
+	obs_source_t *src = item ? obs_sceneitem_get_source(item) : nullptr;
+	if (!item || !source_supports_follow_mouse(src)) {
+		obs_scene_release(scene);
+		return false;
+	}
+	obs_data_t *ps = obs_sceneitem_get_private_settings(item);
+	if (!ps) {
+		obs_scene_release(scene);
+		return false;
+	}
+	const bool was_on = obs_data_get_bool(ps, kFollowKey);
+	if (zoom) {
+		double z = *zoom;
+		if (!(z >= 1.0))
+			z = 1.0;
+		if (z > 8.0)
+			z = 8.0;
+		obs_data_set_double(ps, kFollowZoomKey, z);
+	} else if (!obs_data_has_user_value(ps, kFollowZoomKey)) {
+		obs_data_set_double(ps, kFollowZoomKey, kFollowDefaultZoom);
+	}
+	if (enable) {
+		if (*enable && !was_on) {
+			obs_data_t *sc = obs_data_create();
+			obs_sceneitem_crop c;
+			obs_sceneitem_get_crop(item, &c);
+			obs_data_set_int(sc, "crop_left", c.left);
+			obs_data_set_int(sc, "crop_top", c.top);
+			obs_data_set_int(sc, "crop_right", c.right);
+			obs_data_set_int(sc, "crop_bottom", c.bottom);
+			obs_data_set_obj(ps, kFollowSavedCropKey, sc);
+			obs_data_release(sc);
+			obs_data_set_bool(ps, kFollowKey, true);
+			const char *uuid = obs_source_get_uuid(src);
+			follow_state_.erase(followed_name_ + "|" + (uuid ? uuid : ""));
+			ensure_follow_tick_locked();
+		} else if (!*enable && was_on) {
+			obs_data_set_bool(ps, kFollowKey, false);
+			obs_data_t *sc = obs_data_get_obj(ps, kFollowSavedCropKey);
+			obs_sceneitem_crop c = {};
+			if (sc) {
+				c.left = (uint32_t)obs_data_get_int(sc, "crop_left");
+				c.top = (uint32_t)obs_data_get_int(sc, "crop_top");
+				c.right = (uint32_t)obs_data_get_int(sc, "crop_right");
+				c.bottom = (uint32_t)obs_data_get_int(sc, "crop_bottom");
+				obs_data_release(sc);
+			}
+			obs_sceneitem_set_crop(item, &c);
+			obs_data_erase(ps, kFollowSavedCropKey);
+		}
+	}
+	obs_data_release(ps);
+	obs_scene_release(scene);
+	obs_log(LOG_INFO, "vertical follow mouse '%s' enable=%s", source_name.c_str(),
+		enable ? (*enable ? "true" : "false") : "(unchanged)");
+	lock.unlock();
+	persist_current_scene_layout();
+	return true;
+}
+
+bool MsrVerticalCanvas::item_follow_mouse(const std::string &source_name, double *zoom_out)
+{
+	if (zoom_out)
+		*zoom_out = kFollowDefaultZoom;
+	if (source_name.empty())
+		return false;
+	obs_scene_t *scene = program_scene();
+	if (!scene)
+		return false;
+	obs_sceneitem_t *item = find_item_by_name(scene, source_name);
+	bool on = false;
+	if (item) {
+		on = item_follow_enabled(item);
+		if (zoom_out)
+			*zoom_out = item_follow_zoom(item);
+	}
+	obs_scene_release(scene);
+	return on;
 }
