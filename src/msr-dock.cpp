@@ -577,8 +577,26 @@ void MsrDock::rebuild_dest_list()
 		vl->addWidget(dr.server);
 		vl->addWidget(new QLabel(QString::fromUtf8(obs_module_text("DestinationKey")), card));
 		vl->addWidget(dr.key);
+		auto *vbr_row = new QWidget(card);
+		auto *vbl = new QHBoxLayout(vbr_row);
+		vbl->setContentsMargins(0, 0, 0, 0);
+		vbl->setSpacing(4);
+		vbl->addWidget(new QLabel(QString::fromUtf8(obs_module_text("DestinationVideoBitrate")), vbr_row));
+		dr.video_bitrate = new QSpinBox(vbr_row);
+		dr.video_bitrate->setRange(0, 100000);
+		dr.video_bitrate->setSingleStep(500);
+		dr.video_bitrate->setSuffix(QStringLiteral(" kbps"));
+		dr.video_bitrate->setSpecialValueText(QString::fromUtf8(obs_module_text("DestinationVideoBitrateGlobal")));
+		dr.video_bitrate->setValue(d.video_bitrate_kbps > 0 ? d.video_bitrate_kbps : 0);
+		dr.video_bitrate->setToolTip(QString::fromUtf8(obs_module_text("DestinationVideoBitrateTooltip")));
+		vbl->addWidget(dr.video_bitrate);
+		vbl->addStretch(1);
+		dr.original = d;
+		dr.has_original = true;
+
 		vl->addWidget(tracks);
 		vl->addWidget(dr.vertical_audio);
+		vl->addWidget(vbr_row);
 		dest_list_layout_->addWidget(card);
 		dest_rows_.push_back(dr);
 	}
@@ -679,9 +697,16 @@ void MsrDock::apply_to_controller()
 			break;
 		}
 	}
+	/* Start from the stored destinations so fields the dock does not edit
+	 * (audio bitrate, and video bitrate if no field) survive dock saves,
+	 * stream start/stop, clipping toggles, etc. Previously every apply reset
+	 * video_bitrate_kbps to 0, which fell back to the global bitrate. */
+	const std::vector<MsrStreamDestination> prev_dests = s.destinations;
 	s.destinations.clear();
 	for (const auto &row : dest_rows_) {
 		MsrStreamDestination d;
+		if (row.has_original)
+			d = row.original;
 		d.name = row.name->text().trimmed().toStdString();
 		d.enabled = row.enabled->isChecked();
 		d.orientation = static_cast<MsrOrientation>(row.orientation->currentData().toInt());
@@ -696,6 +721,18 @@ void MsrDock::apply_to_controller()
 		if (row.vertical_audio)
 			d.vertical_audio_mode =
 				static_cast<MsrVerticalAudioMode>(row.vertical_audio->currentData().toInt());
+		if (!row.has_original) {
+			/* New row: inherit hidden fields from a stored destination with the same name. */
+			for (const auto &p : prev_dests) {
+				if (p.name == d.name) {
+					d.video_bitrate_kbps = p.video_bitrate_kbps;
+					d.audio_bitrate_kbps = p.audio_bitrate_kbps;
+					break;
+				}
+			}
+		}
+		if (row.video_bitrate)
+			d.video_bitrate_kbps = row.video_bitrate->value();
 		if (!d.name.empty())
 			s.destinations.push_back(d);
 	}

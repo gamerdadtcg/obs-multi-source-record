@@ -13,6 +13,7 @@ the Free Software Foundation; either version 2 of the License, or
 #include <QWidget>
 #include <QPointer>
 #include <vector>
+#include "msr-types.hpp"
 
 class QVBoxLayout;
 class QCheckBox;
@@ -34,6 +35,11 @@ struct MsrDestRow {
 	QPushButton *remove = nullptr;
 	QCheckBox *track_checks[6] = {};
 	QComboBox *vertical_audio = nullptr;
+	QSpinBox *video_bitrate = nullptr;
+	/* Destination as loaded into this row. Fields the dock does not edit are
+	 * carried over on apply; if the row was renamed, the new name is matched too. */
+	MsrStreamDestination original;
+	bool has_original = false;
 };
 
 struct MsrSrPickRow {
