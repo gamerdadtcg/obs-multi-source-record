@@ -1709,7 +1709,7 @@ bool MsrVerticalCanvas::set_item_follow_mouse(const std::string &source_name, co
 {
 	if (source_name.empty())
 		return false;
-	std::lock_guard<std::mutex> lock(mutex_);
+	std::unique_lock<std::mutex> lock(mutex_);
 	obs_scene_t *scene = nullptr;
 	if (canvas_ && !followed_name_.empty())
 		scene = obs_canvas_get_scene_by_name(canvas_, followed_name_.c_str());
